@@ -582,9 +582,6 @@ export function looseJsonBody(raw: string): string {
           esc = true;
         } else if (ch === '"') {
           inStr = false;
-        } else if (ch === "{" || ch === "}" || ch === "[" || ch === "]") {
-          escapedBody += `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`;
-          continue;
         }
       } else if (ch === '"') {
         inStr = true;
