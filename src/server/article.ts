@@ -1,6 +1,6 @@
 import type { FrameManifest } from "./frames";
 import type { Transcript } from "./asr";
-import { jsonrepair } from "./vendor/jsonrepair";
+import { jsonrepair } from "jsonrepair";
 
 /**
  * 文章结构：章节 → 内容块。正文里的引用 token 以 [[t01]] / [[f03]] 内联在文本中；
