@@ -268,8 +268,6 @@ class JSONRepairError extends Error {
   }
 }
 
-import { JSONRepairError } from '../utils/JSONRepairError.js';
-import { endsWithCommaOrNewline, insertBeforeLastWhitespace, isControlCharacter, isDelimiter, isDigit, isDoubleQuote, isDoubleQuoteEntity, isDoubleQuoteLike, isFunctionNameChar, isFunctionNameCharStart, isHex, isInsideUnclosedBracket, isQuote, isSingleQuote, isSingleQuoteEntity, isSingleQuoteLike, isSpecialWhitespace, isStartOfValue, isUnquotedStringDelimiter, isValidStringCharacter, isWhitespace, isWhitespaceExceptNewline, matchHtmlEntity, maxHtmlEntityLength, regexUrlChar, regexUrlStart, removeAtIndex, stripLastOccurrence } from '../utils/stringUtils.js';
 const controlCharacters = {
   '\b': '\\b',
   '\f': '\\f',
