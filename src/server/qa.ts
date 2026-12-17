@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { normalizeCitations } from "./article";
 import { citationRetryNote } from "@/lib/citations";
 import type { Transcript, TranscriptSegment } from "./asr";
-import type { Article } from "./article";
 import type { Db } from "./db";
 import { bind, rows as many } from "./sql";
 import type { LLMProvider } from "./generations";

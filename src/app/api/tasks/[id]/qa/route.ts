@@ -7,7 +7,7 @@ import { getRuntime } from "@/server/runtime";
 import { errorFields, logError } from "@/server/log";
 import { requestId } from "@/server/request";
 import { deviceOwner } from "@/server/owner";
-import { QaContextError, validateQaContext, isTurnInFlight, type QaContext } from "@/server/qa";
+import { validateQaContext, isTurnInFlight, type QaContext } from "@/server/qa";
 import type { Article } from "@/server/article";
 
 export const runtime = "nodejs";

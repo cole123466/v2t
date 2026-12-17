@@ -1,5 +1,6 @@
 import type { FrameManifest } from "./frames";
 import type { Transcript } from "./asr";
+import { jsonrepair } from "./vendor/jsonrepair";
 
 /**
  * 文章结构：章节 → 内容块。正文里的引用 token 以 [[t01]] / [[f03]] 内联在文本中；
@@ -549,11 +550,10 @@ export function parseArticleJson(raw: string): unknown {
 
 /**
  * 取出 JSON 主体并修复模型输出的常见缺陷：
- * - ```json 围栏与前后说明文字
- * - 字符串内未转义的英文双引号（"他说"你好"" → 中文引号替代不了时补转义）
- * - 尾随逗号
- * - 输出被长度上限截断（补齐未闭合的字符串/对象/数组）
- * 修复只改结构，不改文字内容。
+ * - ```json 围栏与前后说明文字（保留在本地薄层，避免 jsonrepair 把前后说明修成数组）
+ * - 输出被长度上限截断（先由 closeTruncated 补齐未闭合结构并丢弃残缺段落）
+ * - 其余 JSON 缺陷（数组元素间缺逗号、属性间缺逗号、未转义引号、单引号、注释、尾随逗号等）
+ *   交给 jsonrepair 修复。
  */
 export function looseJsonBody(raw: string): string {
   const trimmed = raw.trim();
@@ -565,95 +565,144 @@ export function looseJsonBody(raw: string): string {
 
   // 截断处理：先看整体是否闭合，不闭合就补齐
   body = closeTruncated(body);
-  // 缺逗号修复必须先于 repairUnescapedQuotes：否则后者会把缺逗号处的
-  // 合法收尾引号误判为正文内引号转义掉，把两个独立字符串焊死
-  body = insertMissingCommas(body);
-  body = repairUnescapedQuotes(body);
-  body = body.replace(/,(\s*[}\]])/g, "$1");
-  return body;
+  // 合法 JSON 直接原样返回，避免 jsonrepair 误判字符串内的未配平括号
+  try {
+    JSON.parse(body);
+    return body;
+  } catch {
+    // 继续走 jsonrepair
+  }
+  // jsonrepair 在字符串内「{ / [」数量多于「} / ]」且结束引号后紧跟「} / ]」时，
+  // 会误判结束引号（可能抛错，也可能把后续结构拆进字符串）。先把字符串内的
+  // 括号转成等价的 Unicode 转义再交给 jsonrepair，JSON.parse 后文本内容不变。
+  const escaped = escapeBracketsInStrings(body);
+  if (escaped !== body) {
+    try {
+      return jsonrepair(escaped);
+    } catch {
+      // 转义后仍失败：退回原始 body 再试，保留 jsonrepair 对未转义引号的修复
+    }
+  }
+  return jsonrepair(body);
 }
 
 /**
- * 补齐模型输出中漏掉的属性间逗号（glm 写长 JSON 的高发缺陷）。
- * 判定条件（全部满足才插逗号，避免误伤）：
- * 1. 当前在字符串外；
- * 2. 该引号开启的是一个"key"字符串——它闭合后紧跟冒号；
- * 3. 前一个非空白字符是某个值的收尾（" } ] 数字或 true/false/null 尾字母），
- *    且不是逗号/冒号（冒号开头说明引号是值而非 key）。
- * 线上案例：sections 长数组结束后直接跟 "mindMap"（trace 426e03a6，
- * position 3702 报 Expected ',' or '}' after property value）。
+ * 把字符串内部的 `{` `}` `[` `]` 转成等价的 Unicode 转义，
+ * 避免 jsonrepair 误判字符串内未配平的括号（覆盖双引号与单引号字符串）。
  */
-function insertMissingCommas(body: string): string {
+function escapeBracketsInStrings(body: string): string {
   let out = "";
-  let inString = false;
+  let quote: '"' | "'" | null = null;
   let escaped = false;
+  let comment: "line" | "block" | null = null;
   for (let i = 0; i < body.length; i++) {
     const ch = body[i];
-    if (inString) {
+    const next = body[i + 1];
+    if (comment === "line") {
       out += ch;
-      if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === '"') inString = false;
+      if (ch === "\n" || ch === "\r") comment = null;
       continue;
     }
-    if (ch !== '"') {
+    if (comment === "block") {
+      out += ch;
+      if (ch === "*" && next === "/") {
+        out += next;
+        i++;
+        comment = null;
+      }
+      continue;
+    }
+    if (quote) {
+      if (escaped) {
+        escaped = false;
+        out += ch;
+        continue;
+      }
+      if (ch === "\\") {
+        escaped = true;
+        out += ch;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+        out += ch;
+        continue;
+      }
+      if (ch === "{" || ch === "}" || ch === "[" || ch === "]") {
+        out += `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`;
+        continue;
+      }
       out += ch;
       continue;
     }
-    // 字符串外的引号：判断它闭合后是否紧跟冒号（即是 key）
-    let j = i + 1;
-    let isKey = false;
-    while (j < body.length) {
-      if (body[j] === "\\") { j += 2; continue; }
-      if (body[j] === '"') {
-        let k = j + 1;
-        while (k < body.length && /\s/.test(body[k])) k++;
-        isKey = body[k] === ":";
-        break;
-      }
-      j++;
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      out += ch;
+      continue;
     }
-    if (isKey) {
-      let p = out.length - 1;
-      while (p >= 0 && /\s/.test(out[p])) p--;
-      const prev = p >= 0 ? out[p] : "";
-      // 裸字母只认 true/false/null 的尾字母（e/l）：更宽的 [a-z] 会把
-      // "key"内含未转义引号的裸字母误判成值结尾，把逗号插进 key 里改坏字段名
-      if (p >= 0 && prev !== "," && /["\}\]0-9eElL]/.test(prev)) {
-        // 补一个逗号并保留原有缩进排版
-        out += ",";
-      }
+    if (ch === "/" && next === "/") {
+      out += ch + next;
+      i++;
+      comment = "line";
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      out += ch + next;
+      i++;
+      comment = "block";
+      continue;
     }
     out += ch;
-    inString = true;
   }
   return out;
 }
 
 /**
- * 处理被长度上限截断的输出。
- * 做法：先从头扫描，记录最后一个"结构完整"的位置（字符串闭合且不在括号中间），
- * 截断到那里，再补齐剩余闭合符号——这样不会把半句话当成完整值。
+ * 扫描 JSON 结构（跳过双/单引号字符串与 //、/* *\/ 注释），返回未闭合括号栈与
+ * 最后一个结构安全点，供截断判断与补齐闭合符复用。
  */
-function closeTruncated(body: string): string {
-  let inString = false;
+function scanStructure(body: string): { stack: string[]; lastSafe: number; complete: boolean } {
+  let quote: '"' | "'" | null = null;
   let escaped = false;
+  let comment: "line" | "block" | null = null;
   const stack: string[] = [];
   let lastSafe = -1; // 最后一个结构安全点（字符串外、刚结束一个值）
 
   for (let i = 0; i < body.length; i++) {
     const ch = body[i];
-    if (inString) {
+    const next = body[i + 1];
+    if (comment === "line") {
+      if (ch === "\n" || ch === "\r") comment = null;
+      continue;
+    }
+    if (comment === "block") {
+      if (ch === "*" && next === "/") {
+        comment = null;
+        i++;
+      }
+      continue;
+    }
+    if (quote) {
       if (escaped) escaped = false;
       else if (ch === "\\") escaped = true;
-      else if (ch === '"') {
-        inString = false;
+      else if (ch === quote) {
+        quote = null;
         lastSafe = i + 1;
       }
       continue;
     }
-    if (ch === '"') {
-      inString = true;
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      comment = "line";
+      i++;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      comment = "block";
+      i++;
       continue;
     }
     if (ch === "{" || ch === "[") {
@@ -670,32 +719,30 @@ function closeTruncated(body: string): string {
     if (/[0-9a-z]/i.test(ch)) lastSafe = i + 1;
   }
 
+  return { stack, lastSafe, complete: !quote && !comment && stack.length === 0 };
+}
+
+/**
+ * 处理被长度上限截断的输出。
+ * 做法：先从头扫描，记录最后一个"结构完整"的位置（字符串闭合且不在括号中间），
+ * 截断到那里，再补齐剩余闭合符号——这样不会把半句话当成完整值。
+ */
+function closeTruncated(body: string): string {
+  const { lastSafe, complete } = scanStructure(body);
+
   // 未截断：原样返回
-  if (!inString && stack.length === 0) return body;
+  if (complete) return body;
 
   // 截断：回到最后一个安全点，再补齐括号
   const truncated = lastSafe > 0 ? body.slice(0, lastSafe) : body;
   let result = truncated.replace(/[,:\s]+$/, "");
 
   // 去掉悬空的 key（"key" 后没有值）
-  result = result.replace(/,\s*"[^"]*"$/, "").replace(/[{[]\s*"[^"]*"$/, (m) =>
-    m.slice(0, 1),
-  );
+  result = result
+    .replace(/,\s*(?:"[^"]*"|'[^']*')$/, "")
+    .replace(/[{[]\s*(?:"[^"]*"|'[^']*')$/, (m) => m.slice(0, 1));
 
-  const reopened: string[] = [];
-  let inStr = false;
-  let esc = false;
-  for (const ch of result) {
-    if (inStr) {
-      if (esc) esc = false;
-      else if (ch === "\\") esc = true;
-      else if (ch === '"') inStr = false;
-      continue;
-    }
-    if (ch === '"') inStr = true;
-    else if (ch === "{" || ch === "[") reopened.push(ch);
-    else if (ch === "}" || ch === "]") reopened.pop();
-  }
+  const reopened = scanStructure(result).stack;
   const closers = reopened.reverse().map((open) => (open === "{" ? "}" : "]"));
   result += closers.join("");
   // 收口后可能留下尾随逗号
@@ -709,48 +756,4 @@ function closeTruncated(body: string): string {
     if (result === before) break;
   }
   return result;
-}
-
-/**
- * 修复字符串内未转义的英文双引号。
- * 判定：字符串内遇到 `"` 后，若其后（跳过空白）不是 , : } ] 或结尾，则该引号属于正文内容。
- */
-function repairUnescapedQuotes(body: string): string {
-  let out = "";
-  let inString = false;
-  let escaped = false;
-  for (let i = 0; i < body.length; i++) {
-    const ch = body[i];
-    if (!inString) {
-      out += ch;
-      if (ch === '"') inString = true;
-      continue;
-    }
-    if (escaped) {
-      out += ch;
-      escaped = false;
-      continue;
-    }
-    if (ch === "\\") {
-      out += ch;
-      escaped = true;
-      continue;
-    }
-    if (ch === '"') {
-      // 看下一个非空白字符，判断是字符串结束还是正文里的引号
-      let j = i + 1;
-      while (j < body.length && /\s/.test(body[j])) j++;
-      const next = body[j];
-      const endsString = next === undefined || next === "," || next === ":" || next === "}" || next === "]";
-      if (endsString) {
-        out += ch;
-        inString = false;
-      } else {
-        out += '\\"';
-      }
-      continue;
-    }
-    out += ch;
-  }
-  return out;
 }
