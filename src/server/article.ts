@@ -563,14 +563,98 @@ export function looseJsonBody(raw: string): string {
   if (start === -1) throw new Error("模型没有返回 JSON 对象");
   body = body.slice(start);
 
-  // 截断处理：先看整体是否闭合，不闭合就补齐
-  body = closeTruncated(body);
+  // 截断处理：先看整体是否闭合，不闭合就补齐；已闭合（含单引号/注释）直接交给 jsonrepair
+  const isStructurallyClosed = (text: string): boolean => {
+    let quote = "";
+    let escaped = false;
+    let lineComment = false;
+    let blockComment = false;
+    const stack: string[] = [];
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      const next = text[i + 1];
+      if (lineComment) {
+        if (ch === "\n") lineComment = false;
+        continue;
+      }
+      if (blockComment) {
+        if (ch === "*" && next === "/") {
+          blockComment = false;
+          i++;
+        }
+        continue;
+      }
+      if (quote) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === quote) quote = "";
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        continue;
+      }
+      if (ch === "/" && next === "/") {
+        lineComment = true;
+        i++;
+        continue;
+      }
+      if (ch === "/" && next === "*") {
+        blockComment = true;
+        i++;
+        continue;
+      }
+      if (ch === "{" || ch === "[") stack.push(ch);
+      else if (ch === "}" || ch === "]") {
+        const open = stack.pop();
+        if ((ch === "}" && open !== "{") || (ch === "]" && open !== "[")) return false;
+      }
+    }
+    return !quote && !blockComment && stack.length === 0;
+  };
+  if (!isStructurallyClosed(body)) body = closeTruncated(body);
   // 合法 JSON 直接原样返回，避免 jsonrepair 误判字符串内的未配平括号
   try {
     JSON.parse(body);
     return body;
   } catch {
-    return jsonrepair(body);
+    const escapeBracketsInStrings = (text: string): string => {
+      let out = "";
+      let quote = "";
+      let escaped = false;
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (quote) {
+          if (escaped) {
+            out += ch;
+            escaped = false;
+          } else if (ch === "\\") {
+            out += ch;
+            escaped = true;
+          } else if (ch === quote) {
+            out += ch;
+            quote = "";
+          } else if (ch === "{") {
+            out += "\\u007b";
+          } else if (ch === "[") {
+            out += "\\u005b";
+          } else {
+            out += ch;
+          }
+        } else {
+          if (ch === '"' || ch === "'") quote = ch;
+          out += ch;
+        }
+      }
+      return out;
+    };
+    try {
+      return jsonrepair(body);
+    } catch (err) {
+      const escaped = escapeBracketsInStrings(body);
+      if (escaped === body) throw err;
+      return jsonrepair(escaped);
+    }
   }
 }
 
