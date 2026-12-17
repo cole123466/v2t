@@ -570,7 +570,28 @@ export function looseJsonBody(raw: string): string {
     JSON.parse(body);
     return body;
   } catch {
-    return jsonrepair(body);
+    // jsonrepair 会把字符串内未配平的 { [ 误判为结构括号：先把字符串内的括号转成 \u 转义再交给它
+    let escapedBody = "";
+    let inStr = false;
+    let esc = false;
+    for (const ch of body) {
+      if (inStr) {
+        if (esc) {
+          esc = false;
+        } else if (ch === "\\") {
+          esc = true;
+        } else if (ch === '"') {
+          inStr = false;
+        } else if (ch === "{" || ch === "}" || ch === "[" || ch === "]") {
+          escapedBody += `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`;
+          continue;
+        }
+      } else if (ch === '"') {
+        inStr = true;
+      }
+      escapedBody += ch;
+    }
+    return jsonrepair(escapedBody);
   }
 }
 
