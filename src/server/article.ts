@@ -1,5 +1,6 @@
 import type { FrameManifest } from "./frames";
 import type { Transcript } from "./asr";
+import { jsonrepair } from "jsonrepair";
 
 /**
  * 文章结构：章节 → 内容块。正文里的引用 token 以 [[t01]] / [[f03]] 内联在文本中；
@@ -549,11 +550,10 @@ export function parseArticleJson(raw: string): unknown {
 
 /**
  * 取出 JSON 主体并修复模型输出的常见缺陷：
- * - ```json 围栏与前后说明文字
- * - 字符串内未转义的英文双引号（"他说"你好"" → 中文引号替代不了时补转义）
- * - 尾随逗号
- * - 输出被长度上限截断（补齐未闭合的字符串/对象/数组）
- * 修复只改结构，不改文字内容。
+ * - ```json 围栏与前后说明文字（保留在本地薄层，避免 jsonrepair 把前后说明修成数组）
+ * - 输出被长度上限截断（先由 closeTruncated 补齐未闭合结构并丢弃残缺段落）
+ * - 其余 JSON 缺陷（数组元素间缺逗号、属性间缺逗号、未转义引号、单引号、注释、尾随逗号等）
+ *   交给 jsonrepair 修复。
  */
 export function looseJsonBody(raw: string): string {
   const trimmed = raw.trim();
@@ -565,67 +565,65 @@ export function looseJsonBody(raw: string): string {
 
   // 截断处理：先看整体是否闭合，不闭合就补齐
   body = closeTruncated(body);
-  // 缺逗号修复必须先于 repairUnescapedQuotes：否则后者会把缺逗号处的
-  // 合法收尾引号误判为正文内引号转义掉，把两个独立字符串焊死
-  body = insertMissingCommas(body);
-  body = repairUnescapedQuotes(body);
-  body = body.replace(/,(\s*[}\]])/g, "$1");
-  return body;
+  // 合法 JSON 直接原样返回，避免 jsonrepair 误判字符串内的未配平括号
+  try {
+    JSON.parse(body);
+    return body;
+  } catch {
+    // 继续走 jsonrepair
+  }
+  try {
+    return jsonrepair(body);
+  } catch (error) {
+    // jsonrepair 在字符串内「{ / [」数量多于「} / ]」且结束引号后紧跟「} / ]」时，
+    // 会误判结束引号并把后续内容并入字符串。兜底：把标准引号字符串内的括号转成
+    // Unicode 转义后重试，JSON.parse 后文本内容不变。
+    const escaped = escapeBracketsInStrings(body);
+    if (escaped !== body) {
+      try {
+        return jsonrepair(escaped);
+      } catch {
+        // 重试仍失败：抛出原始错误
+      }
+    }
+    throw error;
+  }
 }
 
 /**
- * 补齐模型输出中漏掉的属性间逗号（glm 写长 JSON 的高发缺陷）。
- * 判定条件（全部满足才插逗号，避免误伤）：
- * 1. 当前在字符串外；
- * 2. 该引号开启的是一个"key"字符串——它闭合后紧跟冒号；
- * 3. 前一个非空白字符是某个值的收尾（" } ] 数字或 true/false/null 尾字母），
- *    且不是逗号/冒号（冒号开头说明引号是值而非 key）。
- * 线上案例：sections 长数组结束后直接跟 "mindMap"（trace 426e03a6，
- * position 3702 报 Expected ',' or '}' after property value）。
+ * 把标准双引号字符串内部的 `{` `}` `[` `]` 转成等价的 Unicode 转义，
+ * 供 jsonrepair 失败后的兜底重试使用。
  */
-function insertMissingCommas(body: string): string {
+function escapeBracketsInStrings(body: string): string {
   let out = "";
   let inString = false;
   let escaped = false;
-  for (let i = 0; i < body.length; i++) {
-    const ch = body[i];
+  for (const ch of body) {
     if (inString) {
+      if (escaped) {
+        escaped = false;
+        out += ch;
+        continue;
+      }
+      if (ch === "\\") {
+        escaped = true;
+        out += ch;
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+        out += ch;
+        continue;
+      }
+      if (ch === "{" || ch === "}" || ch === "[" || ch === "]") {
+        out += `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`;
+        continue;
+      }
       out += ch;
-      if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === '"') inString = false;
       continue;
     }
-    if (ch !== '"') {
-      out += ch;
-      continue;
-    }
-    // 字符串外的引号：判断它闭合后是否紧跟冒号（即是 key）
-    let j = i + 1;
-    let isKey = false;
-    while (j < body.length) {
-      if (body[j] === "\\") { j += 2; continue; }
-      if (body[j] === '"') {
-        let k = j + 1;
-        while (k < body.length && /\s/.test(body[k])) k++;
-        isKey = body[k] === ":";
-        break;
-      }
-      j++;
-    }
-    if (isKey) {
-      let p = out.length - 1;
-      while (p >= 0 && /\s/.test(out[p])) p--;
-      const prev = p >= 0 ? out[p] : "";
-      // 裸字母只认 true/false/null 的尾字母（e/l）：更宽的 [a-z] 会把
-      // "key"内含未转义引号的裸字母误判成值结尾，把逗号插进 key 里改坏字段名
-      if (p >= 0 && prev !== "," && /["\}\]0-9eElL]/.test(prev)) {
-        // 补一个逗号并保留原有缩进排版
-        out += ",";
-      }
-    }
+    if (ch === '"') inString = true;
     out += ch;
-    inString = true;
   }
   return out;
 }
@@ -709,48 +707,4 @@ function closeTruncated(body: string): string {
     if (result === before) break;
   }
   return result;
-}
-
-/**
- * 修复字符串内未转义的英文双引号。
- * 判定：字符串内遇到 `"` 后，若其后（跳过空白）不是 , : } ] 或结尾，则该引号属于正文内容。
- */
-function repairUnescapedQuotes(body: string): string {
-  let out = "";
-  let inString = false;
-  let escaped = false;
-  for (let i = 0; i < body.length; i++) {
-    const ch = body[i];
-    if (!inString) {
-      out += ch;
-      if (ch === '"') inString = true;
-      continue;
-    }
-    if (escaped) {
-      out += ch;
-      escaped = false;
-      continue;
-    }
-    if (ch === "\\") {
-      out += ch;
-      escaped = true;
-      continue;
-    }
-    if (ch === '"') {
-      // 看下一个非空白字符，判断是字符串结束还是正文里的引号
-      let j = i + 1;
-      while (j < body.length && /\s/.test(body[j])) j++;
-      const next = body[j];
-      const endsString = next === undefined || next === "," || next === ":" || next === "}" || next === "]";
-      if (endsString) {
-        out += ch;
-        inString = false;
-      } else {
-        out += '\\"';
-      }
-      continue;
-    }
-    out += ch;
-  }
-  return out;
 }
