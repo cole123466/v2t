@@ -71,3 +71,65 @@ describe("looseJsonBody 缺逗号修复", () => {
     expect(out.mindMap).toEqual([]);
   });
 });
+
+describe("looseJsonBody jsonrepair 回归防护（#108 / #110）", () => {
+  it("sections 数组元素之间漏逗号（}{，线上 #108 同型）", () => {
+    const out = parse<{ sections: Array<{ id: string }> }>(
+      '{"sections":[{"id":"s1"}{"id":"s2"}]}',
+    );
+    expect(out.sections).toEqual([{ id: "s1" }, { id: "s2" }]);
+  });
+
+  it("jsonrepair 支持的形态：单引号、注释、尾随逗号", () => {
+    expect(parse(`{ /* 块注释 } { ] */ 'a': 1, "b": 'x', }`)).toEqual({ a: 1, b: "x" });
+    expect(parse('{ // 行注释 }\n "a": 1, "b": 2 }')).toEqual({ a: 1, b: 2 });
+    expect(parse('{"a":1,"b":[1,2,],}')).toEqual({ a: 1, b: [1, 2] });
+  });
+
+  it("字符串含未配平左括号且存在其他缺陷时仍能修复（兜底转义）", () => {
+    const out = parse<{ x: number[]; a: string }>(
+      '{"x":[1 2], "a":"包含 { 的说明"}',
+    );
+    expect(out.x).toEqual([1, 2]);
+    expect(out.a).toBe("包含 { 的说明");
+
+    const single = parse<{ x: number[]; a: string }>(
+      `{"x":[1 2], 'a': '包含 { 的说明'}`,
+    );
+    expect(single.x).toEqual([1, 2]);
+    expect(single.a).toBe("包含 { 的说明");
+
+    // 结束引号后紧跟 ] 时 jsonrepair 会静默把字符串拆开，转义后正文保持完整
+    const inArray = parse<{ x: number[]; list: string[] }>(
+      '{"x":[1 2], "list":["包含 [ 的说明"]}',
+    );
+    expect(inArray.x).toEqual([1, 2]);
+    expect(inArray.list).toEqual(["包含 [ 的说明"]);
+  });
+
+  it("单引号字符串含裸引号、注释含括号时不会被 closeTruncated 误截断", () => {
+    expect(parse(`{'a': 'he said "hi" { and [', 'b': 2}`)).toEqual({
+      a: 'he said "hi" { and [',
+      b: 2,
+    });
+    expect(parse('{"a": 1, /* comment } { ] */ "b": 2}')).toEqual({ a: 1, b: 2 });
+    expect(parse('{"a": 1, // comment } {\n "b": 2}')).toEqual({ a: 1, b: 2 });
+  });
+
+  it("不往字符串正文插逗号，正文内容保持原样", () => {
+    const out = parse<{ a: string; b: number }>(
+      '{"a":"前}{后，带 \\"引号\\" 和 ] 的内容"\n"b":1}',
+    );
+    expect(out.a).toBe('前}{后，带 "引号" 和 ] 的内容');
+    expect(out.b).toBe(1);
+  });
+
+  it("行为边界锁定：未转义引号与相邻字符串按 jsonrepair 约定修复", () => {
+    expect(parse('{"tags":["关键词"AI""]}')).toEqual({ tags: ['关键词"AI"'] });
+    expect(parse('{"a":["a" "b"]}')).toEqual({ a: ["a", "b"] });
+    expect(parse('{"text":"他说的"配置外置化"就是这个意思","id":"s1"}')).toEqual({
+      text: '他说的"配置外置化"就是这个意思',
+      id: "s1",
+    });
+  });
+});

@@ -2,7 +2,6 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { buildCatalog } from "@/server/article";
 import { ArticleService, ArticleStore } from "@/server/articles";
 import { ActivityStore } from "@/server/activities";
 import { runArticleJob } from "@/server/article-jobs";
@@ -32,11 +31,6 @@ const TRANSCRIPT = {
     { start: 30, end: 45, text: "第一个要点" },
   ],
 };
-const MANIFEST = {
-  width: 1280,
-  frames: [{ id: "f00", tSec: 5, file: "frames/f00.jpg", kind: "overview" as const, width: 1280 }],
-};
-
 function fakeLlm(sectionCount = 2, failAt?: number): LLMProvider {
   let calls = 0;
   return {

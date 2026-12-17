@@ -13,7 +13,6 @@ import {
   shouldSendFullTranscript,
   tokenize,
   validateQaContext,
-  type QaContext,
 } from "@/server/qa";
 
 let dir: string;
