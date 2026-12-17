@@ -253,9 +253,9 @@ function isInsideUnclosedBracket(text, closeChar) {
     case ')':
       return countOccurrences(text, '(') > countOccurrences(text, ')');
     case ']':
-      return countOccurrences(text, '[') > countOccurrences(text, ']');
+      return countOccurrences(text, '[') > countOccurrences(text, ']') && !/\[\s*$/.test(text);
     case '}':
-      return countOccurrences(text, '{') > countOccurrences(text, '}');
+      return countOccurrences(text, '{') > countOccurrences(text, '}') && !/\{\s*$/.test(text);
     default:
       return false;
   }
