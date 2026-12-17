@@ -71,3 +71,56 @@ describe("looseJsonBody 缺逗号修复", () => {
     expect(out.mindMap).toEqual([]);
   });
 });
+
+describe("looseJsonBody 数组缺逗号与内容回归（#108 / #110）", () => {
+  it("sections 数组元素之间漏逗号（}{）仍能解析出全部元素", () => {
+    // #108 真实 trace 未随票附上，使用票内最小复现形态并带完整字段
+    const out = parse<{
+      title: string;
+      sections: Array<{ id: string; title: string; summary: string }>;
+      mindMap: unknown[];
+    }>(
+      '{"title":"T","sections":[{"id":"s1","title":"第一章","summary":"要点一"}{"id":"s2","title":"第二章","summary":"要点二"}],"mindMap":[]}',
+    );
+    expect(out.title).toBe("T");
+    expect(out.mindMap).toEqual([]);
+    expect(out.sections).toEqual([
+      { id: "s1", title: "第一章", summary: "要点一" },
+      { id: "s2", title: "第二章", summary: "要点二" },
+    ]);
+  });
+
+  it("不往正文插逗号：标签内未转义引号只补转义", () => {
+    const out = parse<{ tags: string[] }>('{"tags":["关键词"AI""]}');
+    expect(out.tags).toEqual(['关键词"AI"']);
+  });
+
+  it("正文含形似 JSON 边界的字符时内容保持完整", () => {
+    const out = parse<{ text: string; note: string }>(
+      '{"text":"前文}{后文，仍是一段","note":"a, b"}',
+    );
+    expect(out).toEqual({ text: "前文}{后文，仍是一段", note: "a, b" });
+  });
+});
+
+describe("looseJsonBody 合同边界（jsonrepair golden）", () => {
+  it("未转义内引号：补转义后正文完整保留", () => {
+    const raw = '{"text":"他说的"配置外置化"就是这个意思","id":"s1"}';
+    expect(parse(raw)).toEqual({ text: '他说的"配置外置化"就是这个意思', id: "s1" });
+    expect(looseJsonBody(raw)).toContain('\\"配置外置化\\"');
+  });
+
+  it("相邻字符串：带 + 的连接被合并，数组内缺逗号拆成两项", () => {
+    expect(parse('{"text":"a" + "b"}')).toEqual({ text: "ab" });
+    expect(parse('{"items":["a" "b"]}')).toEqual({ items: ["a", "b"] });
+  });
+
+  it("注释样式文本：结构注释被移除，畸形字符串中的注释样本文本会被拆开", () => {
+    expect(parse('{"a":"foo",/*hello*/"b":"bar"}')).toEqual({ a: "foo", b: "bar" });
+    expect(parse('{"a":["abc,/*comment*/"def"]}')).toEqual({ a: ["abc", "def"] });
+  });
+
+  it("单引号与尾随逗号", () => {
+    expect(parse("{'a':1,'b':[2,3,],}")).toEqual({ a: 1, b: [2, 3] });
+  });
+});
