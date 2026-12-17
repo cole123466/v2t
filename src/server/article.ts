@@ -565,7 +565,13 @@ export function looseJsonBody(raw: string): string {
 
   // 截断处理：先看整体是否闭合，不闭合就补齐
   body = closeTruncated(body);
-  return jsonrepair(body);
+  // 合法 JSON 直接原样返回，避免 jsonrepair 误判字符串内的未配平括号
+  try {
+    JSON.parse(body);
+    return body;
+  } catch {
+    return jsonrepair(body);
+  }
 }
 
 /**
