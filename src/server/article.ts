@@ -548,6 +548,173 @@ export function parseArticleJson(raw: string): unknown {
   return JSON.parse(looseJsonBody(raw));
 }
 
+type JsonLexEvent =
+  | {
+      type: "string";
+      start: number;
+      end: number;
+      quote: '"' | "'";
+      closed: boolean;
+      escapedAtEnd: boolean;
+    }
+  | { type: "comment"; kind: "line" | "block"; start: number; end: number; closed: boolean }
+  | { type: "bracket"; index: number; ch: "{" | "[" | "}" | "]" }
+  | { type: "other"; index: number; ch: string };
+
+function isWordChar(ch: string | undefined): boolean {
+  if (!ch) return false;
+  return /[A-Za-z0-9_$]/.test(ch) || ch.charCodeAt(0) > 127;
+}
+
+/**
+ * 统一的词法扫描：供闭合判断、截断补齐和括号转义共用，保证三者对
+ * 双引号/单引号字符串、转义与行/块注释的判定一致。
+ * 单引号仅在不是"词内撇号"（如 don't）时视为字符串起点。
+ */
+function* lexJson(text: string): Generator<JsonLexEvent> {
+  let lastSignificant: string | null = null;
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    const next = text[i + 1];
+    if (ch === "/" && next === "/") {
+      const start = i;
+      i += 2;
+      while (i < text.length && text[i] !== "\n") i++;
+      yield { type: "comment", kind: "line", start, end: i, closed: i < text.length };
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      const start = i;
+      i += 2;
+      let closed = false;
+      while (i < text.length) {
+        if (text[i] === "*" && text[i + 1] === "/") {
+          i += 2;
+          closed = true;
+          break;
+        }
+        i++;
+      }
+      yield { type: "comment", kind: "block", start, end: i, closed };
+      continue;
+    }
+    const prev = i > 0 ? text[i - 1] : undefined;
+    const singleQuoteStarts =
+      ch === "'" && !isWordChar(prev) && !isWordChar(lastSignificant ?? undefined);
+    if (ch === '"' || singleQuoteStarts) {
+      const quote = ch as '"' | "'";
+      const start = i;
+      i++;
+      let escaped = false;
+      let closed = false;
+      while (i < text.length) {
+        const c = text[i];
+        if (escaped) {
+          escaped = false;
+          i++;
+          continue;
+        }
+        if (c === "\\") {
+          escaped = true;
+          i++;
+          continue;
+        }
+        if (c === quote) {
+          i++;
+          closed = true;
+          break;
+        }
+        i++;
+      }
+      yield { type: "string", start, end: i, quote, closed, escapedAtEnd: escaped };
+      lastSignificant = quote;
+      continue;
+    }
+    if (ch === "{" || ch === "[" || ch === "}" || ch === "]") {
+      yield { type: "bracket", index: i, ch };
+      lastSignificant = ch;
+      i++;
+      continue;
+    }
+    yield { type: "other", index: i, ch };
+    if (!/\s/.test(ch)) lastSignificant = ch;
+    i++;
+  }
+}
+
+function isStructurallyClosed(text: string): boolean {
+  const stack: string[] = [];
+  for (const ev of lexJson(text)) {
+    if (ev.type === "string") {
+      if (!ev.closed) return false;
+    } else if (ev.type === "comment") {
+      if (ev.kind === "block" && !ev.closed) return false;
+    } else if (ev.type === "bracket") {
+      if (ev.ch === "{" || ev.ch === "[") {
+        stack.push(ev.ch);
+      } else {
+        const open = stack.pop();
+        if ((ev.ch === "}" && open !== "{") || (ev.ch === "]" && open !== "[")) return false;
+      }
+    }
+  }
+  return stack.length === 0;
+}
+
+const BRACKET_ESCAPES: Record<string, string> = {
+  "{": "\\u007b",
+  "[": "\\u005b",
+  "}": "\\u007d",
+  "]": "\\u005d",
+};
+
+function escapeBracketsInStrings(text: string): string {
+  let out = "";
+  for (const ev of lexJson(text)) {
+    if (ev.type === "comment") {
+      out += text.slice(ev.start, ev.end);
+      continue;
+    }
+    if (ev.type === "string") {
+      out += ev.quote;
+      const contentEnd = ev.closed ? ev.end - 1 : ev.end;
+      for (let i = ev.start + 1; i < contentEnd; i++) {
+        const c = text[i];
+        if (c === "\\") {
+          out += c;
+          if (i + 1 < contentEnd) {
+            out += text[i + 1];
+            i++;
+          }
+          continue;
+        }
+        out += BRACKET_ESCAPES[c] ?? c;
+      }
+      if (ev.closed) out += ev.quote;
+      continue;
+    }
+    out += text[ev.index];
+  }
+  return out;
+}
+
+function stripTrailingCommasOutsideStrings(text: string): string {
+  const removals = new Set<number>();
+  for (const ev of lexJson(text)) {
+    if (ev.type !== "bracket" || (ev.ch !== "}" && ev.ch !== "]")) continue;
+    let j = ev.index - 1;
+    while (j >= 0 && /\s/.test(text[j])) j--;
+    if (j >= 0 && text[j] === ",") removals.add(j);
+  }
+  if (removals.size === 0) return text;
+  let out = "";
+  for (let i = 0; i < text.length; i++) {
+    if (!removals.has(i)) out += text[i];
+  }
+  return out;
+}
+
 /**
  * 取出 JSON 主体并修复模型输出的常见缺陷：
  * - ```json 围栏与前后说明文字（保留在本地薄层，避免 jsonrepair 把前后说明修成数组）
@@ -564,97 +731,22 @@ export function looseJsonBody(raw: string): string {
   body = body.slice(start);
 
   // 截断处理：先看整体是否闭合，不闭合就补齐；已闭合（含单引号/注释）直接交给 jsonrepair
-  const isStructurallyClosed = (text: string): boolean => {
-    let quote = "";
-    let escaped = false;
-    let lineComment = false;
-    let blockComment = false;
-    const stack: string[] = [];
-    for (let i = 0; i < text.length; i++) {
-      const ch = text[i];
-      const next = text[i + 1];
-      if (lineComment) {
-        if (ch === "\n") lineComment = false;
-        continue;
-      }
-      if (blockComment) {
-        if (ch === "*" && next === "/") {
-          blockComment = false;
-          i++;
-        }
-        continue;
-      }
-      if (quote) {
-        if (escaped) escaped = false;
-        else if (ch === "\\") escaped = true;
-        else if (ch === quote) quote = "";
-        continue;
-      }
-      if (ch === '"' || ch === "'") {
-        quote = ch;
-        continue;
-      }
-      if (ch === "/" && next === "/") {
-        lineComment = true;
-        i++;
-        continue;
-      }
-      if (ch === "/" && next === "*") {
-        blockComment = true;
-        i++;
-        continue;
-      }
-      if (ch === "{" || ch === "[") stack.push(ch);
-      else if (ch === "}" || ch === "]") {
-        const open = stack.pop();
-        if ((ch === "}" && open !== "{") || (ch === "]" && open !== "[")) return false;
-      }
-    }
-    return !quote && !blockComment && stack.length === 0;
-  };
   if (!isStructurallyClosed(body)) body = closeTruncated(body);
+
   // 合法 JSON 直接原样返回，避免 jsonrepair 误判字符串内的未配平括号
   try {
     JSON.parse(body);
     return body;
   } catch {
-    const escapeBracketsInStrings = (text: string): string => {
-      let out = "";
-      let quote = "";
-      let escaped = false;
-      for (let i = 0; i < text.length; i++) {
-        const ch = text[i];
-        if (quote) {
-          if (escaped) {
-            out += ch;
-            escaped = false;
-          } else if (ch === "\\") {
-            out += ch;
-            escaped = true;
-          } else if (ch === quote) {
-            out += ch;
-            quote = "";
-          } else if (ch === "{") {
-            out += "\\u007b";
-          } else if (ch === "[") {
-            out += "\\u005b";
-          } else {
-            out += ch;
-          }
-        } else {
-          if (ch === '"' || ch === "'") quote = ch;
-          out += ch;
-        }
-      }
-      return out;
-    };
-    try {
-      return jsonrepair(body);
-    } catch (err) {
-      const escaped = escapeBracketsInStrings(body);
-      if (escaped === body) throw err;
-      return jsonrepair(escaped);
-    }
+    // 交给 jsonrepair 处理
+  }
+  try {
+    return jsonrepair(body);
+  } catch (err) {
+    // jsonrepair 可能因字符串内的未配平括号报错，转义后再试一次
+    const escaped = escapeBracketsInStrings(body);
+    if (escaped !== body) return jsonrepair(escaped);
+    throw err;
   }
 }
 
@@ -662,72 +754,75 @@ export function looseJsonBody(raw: string): string {
  * 处理被长度上限截断的输出。
  * 做法：先从头扫描，记录最后一个"结构完整"的位置（字符串闭合且不在括号中间），
  * 截断到那里，再补齐剩余闭合符号——这样不会把半句话当成完整值。
+ * 引号、注释与结构括号的判定与 isStructurallyClosed 共用 lexJson。
  */
 function closeTruncated(body: string): string {
-  let inString = false;
-  let escaped = false;
+  if (isStructurallyClosed(body)) return body;
+
   const stack: string[] = [];
   let lastSafe = -1; // 最后一个结构安全点（字符串外、刚结束一个值）
 
-  for (let i = 0; i < body.length; i++) {
-    const ch = body[i];
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === '"') {
-        inString = false;
-        lastSafe = i + 1;
+  for (const ev of lexJson(body)) {
+    if (ev.type === "string") {
+      if (ev.closed) lastSafe = ev.end;
+    } else if (ev.type === "bracket") {
+      if (ev.ch === "{" || ev.ch === "[") {
+        stack.push(ev.ch);
+      } else {
+        stack.pop();
+        lastSafe = ev.index + 1;
       }
-      continue;
+    } else if (ev.type === "other") {
+      // 数字 / true / false / null 的结尾字符也算安全点
+      if (/[0-9a-z]/i.test(ev.ch)) lastSafe = ev.index + 1;
     }
-    if (ch === '"') {
-      inString = true;
-      continue;
-    }
-    if (ch === "{" || ch === "[") {
-      stack.push(ch);
-      continue;
-    }
-    if (ch === "}" || ch === "]") {
-      stack.pop();
-      lastSafe = i + 1;
-      continue;
-    }
-    if (/\s/.test(ch)) continue;
-    // 数字 / true / false / null 的结尾字符也算安全点
-    if (/[0-9a-z]/i.test(ch)) lastSafe = i + 1;
   }
-
-  // 未截断：原样返回
-  if (!inString && stack.length === 0) return body;
 
   // 截断：回到最后一个安全点，再补齐括号
   const truncated = lastSafe > 0 ? body.slice(0, lastSafe) : body;
   let result = truncated.replace(/[,:\s]+$/, "");
 
-  // 去掉悬空的 key（"key" 后没有值）
-  result = result.replace(/,\s*"[^"]*"$/, "").replace(/[{[]\s*"[^"]*"$/, (m) =>
-    m.slice(0, 1),
-  );
+  // 去掉悬空的 key（"key"/'key' 后没有值）
+  result = result
+    .replace(/,\s*(?:"[^"]*"|'[^']*')$/, "")
+    .replace(/([{\[])\s*(?:"[^"]*"|'[^']*')$/, "$1");
 
   const reopened: string[] = [];
-  let inStr = false;
-  let esc = false;
-  for (const ch of result) {
-    if (inStr) {
-      if (esc) esc = false;
-      else if (ch === "\\") esc = true;
-      else if (ch === '"') inStr = false;
-      continue;
+  let openString: '"' | "'" | null = null;
+  let openStringEscaped = false;
+  let openLineComment = false;
+  let openBlockComment = false;
+  for (const ev of lexJson(result)) {
+    if (ev.type === "string") {
+      if (ev.closed) {
+        openString = null;
+        openStringEscaped = false;
+      } else {
+        openString = ev.quote;
+        openStringEscaped = ev.escapedAtEnd;
+      }
+    } else if (ev.type === "comment") {
+      if (ev.kind === "line") {
+        openLineComment = !ev.closed;
+      } else {
+        openBlockComment = !ev.closed;
+      }
+    } else if (ev.type === "bracket") {
+      if (ev.ch === "{" || ev.ch === "[") reopened.push(ev.ch);
+      else reopened.pop();
     }
-    if (ch === '"') inStr = true;
-    else if (ch === "{" || ch === "[") reopened.push(ch);
-    else if (ch === "}" || ch === "]") reopened.pop();
+  }
+  if (openLineComment) result += "\n";
+  if (openBlockComment) result += "*/";
+  if (openString) {
+    // 字符串末尾若停在反斜杠转义态，先补一个反斜杠让闭合引号生效
+    if (openStringEscaped) result += "\\";
+    result += openString;
   }
   const closers = reopened.reverse().map((open) => (open === "{" ? "}" : "]"));
   result += closers.join("");
-  // 收口后可能留下尾随逗号
-  result = result.replace(/,(\s*[}\]])/g, "$1");
+  // 收口后可能留下尾随逗号（只处理字符串与注释外的结构逗号）
+  result = stripTrailingCommasOutsideStrings(result);
   // 截断点恰好在"还没写值的 key"上时会补出空对象（如 blocks 末尾的 {}），丢掉它
   for (let i = 0; i < 3; i++) {
     const before = result;
