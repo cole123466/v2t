@@ -49,6 +49,7 @@ DB_PATH=${DEPLOY_DB_PATH:-$REPO/data/v2t.db}
 WEBHOOK=${DEPLOY_NOTIFY_WEBHOOK:-}
 GIT_TIMEOUT=${DEPLOY_GIT_TIMEOUT:-60}
 NPM_TIMEOUT=${DEPLOY_NPM_TIMEOUT:-900}
+BUILD_TIMEOUT=${DEPLOY_BUILD_TIMEOUT:-600}
 
 STATE_FILE=$STATE_DIR/state.env
 LOCK_FILE=$STATE_DIR/deploy.lock
@@ -158,6 +159,11 @@ rollback() {
   log "清除 .next（回滚后防 HMR 刷新循环）"
   rm -rf "$REPO/.next" || log "清除 .next 失败（忽略，继续启动）"
 
+  # --skip-build 的服务需要 .next；清掉后必须显式构建，否则回滚后仍起不来
+  if [ ! -f "$REPO/.next/BUILD_ID" ]; then
+    build_app || log "CRITICAL 回滚后构建失败，服务可能无法启动"
+  fi
+
   systemctl reset-failed "$SERVICE" 2>/dev/null; systemctl start "$SERVICE" >/dev/null 2>&1 || log "CRITICAL 回滚后启动失败"
 
   if wait_health; then
@@ -255,6 +261,11 @@ deploy() {
   rm -rf "$REPO/.next" && log ".next 已清除" || log "清除 .next 失败（忽略，继续启动）"
   [ ! -d "$REPO/.next" ] || log "警告：.next 清除后仍存在，检查磁盘/权限"
 
+  # --skip-build 的服务需要 .next；清掉后必须显式构建，否则 start 必然失败
+  if [ ! -f "$REPO/.next/BUILD_ID" ] && ! build_app; then
+    rollback "$prev" "$target" "清理 .next 后显式构建失败" "$lock_changed"
+  fi
+
   systemctl reset-failed "$SERVICE" 2>/dev/null || true
   if ! systemctl start "$SERVICE" >/dev/null 2>&1; then
     rollback "$prev" "$target" "systemctl start 失败" "$lock_changed"
@@ -317,6 +328,25 @@ app_busy() {
 
 mem_available_mb() {
   awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo
+}
+
+# 清掉 .next 后必须显式构建：v2t-dev.service 带 --skip-build，直接 start 会因
+# ".next 不存在" 立即退出。限 --max-old-space-size=1024 防 next build 在本机
+# 1.7G 物理内存下被 OOM killer 杀（历史 11-28 两次被杀，峰值 ~1.2G）。
+build_app() {
+  local out rc
+  out=$(mktemp) || { log "构建失败：无法创建临时日志"; return 1; }
+  log "显式构建生产包（限堆 1024MB，超时 ${BUILD_TIMEOUT}s）"
+  ( cd "$REPO" && NODE_OPTIONS="--max-old-space-size=1024" timeout "$BUILD_TIMEOUT" npm run build ) >"$out" 2>&1
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    log "构建失败（rc=$rc）：$(tail -15 "$out" | tr '\n' ';')"
+    rm -f "$out"
+    return 1
+  fi
+  rm -f "$out"
+  log "构建完成（.next/BUILD_ID=$(cat "$REPO/.next/BUILD_ID" 2>/dev/null || echo '?')）"
+  return 0
 }
 
 wait_health() {
