@@ -14,6 +14,7 @@
 # 配置：/etc/v2t-deploy.conf（可选，写 DEPLOY_* 变量），或直接给环境变量：
 #   DEPLOY_REPO / DEPLOY_BRANCH / DEPLOY_SERVICE / DEPLOY_APP_PORT
 #   DEPLOY_MIN_MEM_MB=250 / DEPLOY_HEALTH_TIMEOUT=90 / DEPLOY_NPM_TIMEOUT=900
+#   DEPLOY_BUILD_TIMEOUT=600
 #   DEPLOY_NOTIFY_WEBHOOK=<飞书自定义机器人 webhook；不配则复用 agent 的飞书应用通道>
 # 用法：
 #   scripts/deploy-sync.sh            # 正常部署（systemd 调用）
@@ -49,6 +50,7 @@ DB_PATH=${DEPLOY_DB_PATH:-$REPO/data/v2t.db}
 WEBHOOK=${DEPLOY_NOTIFY_WEBHOOK:-}
 GIT_TIMEOUT=${DEPLOY_GIT_TIMEOUT:-60}
 NPM_TIMEOUT=${DEPLOY_NPM_TIMEOUT:-900}
+BUILD_TIMEOUT=${DEPLOY_BUILD_TIMEOUT:-600}
 
 STATE_FILE=$STATE_DIR/state.env
 LOCK_FILE=$STATE_DIR/deploy.lock
@@ -116,6 +118,9 @@ rollback() {
   # reset 是空操作且「已回滚」通知是误导：显式报无法自动回滚，尽力拉起当前版本
   if [ "$prev" = "$target" ]; then
     log "CRITICAL 部署失败：$reason，且无上一个健康版本可回滚，尽力拉起当前版本"
+    if ! build_app; then
+      log "CRITICAL 无基线回滚：构建失败，继续尝试启动"
+    fi
     systemctl reset-failed "$SERVICE" 2>/dev/null; systemctl start "$SERVICE" >/dev/null 2>&1 || true
     if wait_health; then
       # 冷编译可能超过健康窗口但服务最终能起来：恢复健康就恢复正常轮转，
@@ -157,6 +162,11 @@ rollback() {
   # 回滚后代码变了，同样清 .next 防 HMR 整页刷新循环；失败不阻断回滚启动
   log "清除 .next（回滚后防 HMR 刷新循环）"
   rm -rf "$REPO/.next" || log "清除 .next 失败（忽略，继续启动）"
+
+  # 服务带 --skip-build，缺 .next 会启动即退出；构建失败记录 CRITICAL 但继续尝试启动
+  if ! build_app; then
+    log "CRITICAL 回滚后构建失败，继续尝试启动"
+  fi
 
   systemctl reset-failed "$SERVICE" 2>/dev/null; systemctl start "$SERVICE" >/dev/null 2>&1 || log "CRITICAL 回滚后启动失败"
 
@@ -255,6 +265,11 @@ deploy() {
   rm -rf "$REPO/.next" && log ".next 已清除" || log "清除 .next 失败（忽略，继续启动）"
   [ ! -d "$REPO/.next" ] || log "警告：.next 清除后仍存在，检查磁盘/权限"
 
+  # 服务带 --skip-build，缺 .next 会启动即退出；构建失败走回滚
+  if ! build_app; then
+    rollback "$prev" "$target" "构建失败" "$lock_changed"
+  fi
+
   systemctl reset-failed "$SERVICE" 2>/dev/null || true
   if ! systemctl start "$SERVICE" >/dev/null 2>&1; then
     rollback "$prev" "$target" "systemctl start 失败" "$lock_changed"
@@ -271,6 +286,28 @@ deploy() {
   LAST_REASON=""
   save_state
   notify "v2t 网站已更新到最新（${target:0:7}）：$(git -C "$REPO" log -1 --format=%s "$target")"
+}
+
+# 服务由 --skip-build 启动，需要 .next 产物存在。
+# 本机物理内存 1.7G，历史 next build 峰值 ~1.2G，限堆 1024MB 防 OOM。
+build_app() {
+  if [ -f "$REPO/.next/BUILD_ID" ]; then
+    log ".next/BUILD_ID 已存在，跳过构建"
+    return 0
+  fi
+  log "开始构建（npm run build，超时 ${BUILD_TIMEOUT}s，限堆 1024MB）"
+  local rc=0
+  ( cd "$REPO" && NODE_OPTIONS=--max-old-space-size=1024 timeout "$BUILD_TIMEOUT" npm run build ) || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    log "构建完成"
+    return 0
+  fi
+  if [ "$rc" -eq 124 ]; then
+    log "构建超时（${BUILD_TIMEOUT}s，退出码 124）"
+  else
+    log "构建失败（退出码 $rc）"
+  fi
+  return "$rc"
 }
 
 port_in_use() {
