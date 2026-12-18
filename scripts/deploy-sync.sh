@@ -194,6 +194,11 @@ deploy() {
   # 第 4 参：resume 重跑时透传外层已计算的 lock_changed（restart_only=1 不会重算）
   local lock_changed=${4:-0}
 
+  # 部署过程中服务可能处于停止状态：任何未预期退出（含 systemd TimeoutStartSec
+  # 终止）都先把服务拉起来，避免停在停服状态
+  trap 'exit 143' TERM
+  trap 'if [ "${DRY_RUN:-0}" != "1" ]; then systemctl is-active --quiet "$SERVICE" 2>/dev/null || { systemctl reset-failed "$SERVICE" 2>/dev/null; systemctl start "$SERVICE" >/dev/null 2>&1 || true; }; fi' EXIT
+
   if [ "$restart_only" = "1" ]; then
     log "代码已在目标提交，仅重启 $SERVICE"
     notify "v2t 开始部署 ${target:0:7}（代码已在目标提交，仅重启）"
