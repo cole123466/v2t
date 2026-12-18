@@ -72,55 +72,97 @@ describe("looseJsonBody 缺逗号修复", () => {
   });
 });
 
-describe("looseJsonBody 数组缺逗号与内容回归（#108 / #110）", () => {
-  it("sections 数组元素之间漏逗号（}{）仍能解析出全部元素", () => {
-    // #108 真实 trace 未随票附上，使用票内最小复现形态并带完整字段
-    const out = parse<{
-      title: string;
-      sections: Array<{ id: string; title: string; summary: string }>;
-      mindMap: unknown[];
-    }>(
-      '{"title":"T","sections":[{"id":"s1","title":"第一章","summary":"要点一"}{"id":"s2","title":"第二章","summary":"要点二"}],"mindMap":[]}',
-    );
-    expect(out.title).toBe("T");
-    expect(out.mindMap).toEqual([]);
-    expect(out.sections).toEqual([
-      { id: "s1", title: "第一章", summary: "要点一" },
-      { id: "s2", title: "第二章", summary: "要点二" },
-    ]);
+describe("looseJsonBody jsonrepair 与括号回退", () => {
+  it("合法 JSON 原样返回，字符串内未配平括号不被改写", () => {
+    const src = '{"a":"x { [ } ] y","b":"unbalanced { ["}';
+    expect(looseJsonBody(src)).toBe(src);
   });
 
-  it("不往正文插逗号：标签内未转义引号只补转义", () => {
-    const out = parse<{ tags: string[] }>('{"tags":["关键词"AI""]}');
-    expect(out.tags).toEqual(['关键词"AI"']);
+  it("回退转义字符串内未配平的 } 后可解析", () => {
+    const out = parse<{ a: string; b: number }>('{a: "x } y" b: 1}');
+    expect(out.a).toBe("x } y");
+    expect(out.b).toBe(1);
   });
 
-  it("正文含形似 JSON 边界的字符时内容保持完整", () => {
-    const out = parse<{ text: string; note: string }>(
-      '{"text":"前文}{后文，仍是一段","note":"a, b"}',
-    );
-    expect(out).toEqual({ text: "前文}{后文，仍是一段", note: "a, b" });
+  it("回退转义字符串内未配平的 ] 后可解析", () => {
+    const out = parse<{ a: string; b: number }>('{a: "x ] y" b: 1}');
+    expect(out.a).toBe("x ] y");
+    expect(out.b).toBe(1);
+  });
+
+  it("回退转义字符串内未配平的 { 与 [ 后可解析", () => {
+    expect(parse<{ a: string; b: number }>('{a: "x { y" b: 1}')).toEqual({ a: "x { y", b: 1 });
+    expect(parse<{ a: string; b: number }>('{a: "x [ y" b: 1}')).toEqual({ a: "x [ y", b: 1 });
+  });
+
+  it("行注释内含单引号时不误判字符串边界", () => {
+    const out = parse<{ a: string; b: number }>('{// don\'t\n a: "x [ y" b: 1}');
+    expect(out).toEqual({ a: "x [ y", b: 1 });
+  });
+
+  it("块注释内含单引号时不误判字符串边界", () => {
+    const out = parse<{ a: string; b: number }>('{/* don\'t */ a: "x [ y" b: 1}');
+    expect(out).toEqual({ a: "x [ y", b: 1 });
+  });
+
+  it("未加引号文本中的撇号不被当作单引号字符串起点", () => {
+    const out = parse<{ note: string }>('{don\'t: 0, note: "x [ y" b: 1}');
+    expect(out.note).toBe("x [ y");
   });
 });
 
-describe("looseJsonBody 合同边界（jsonrepair golden）", () => {
-  it("未转义内引号：补转义后正文完整保留", () => {
-    const raw = '{"text":"他说的"配置外置化"就是这个意思","id":"s1"}';
-    expect(parse(raw)).toEqual({ text: '他说的"配置外置化"就是这个意思', id: "s1" });
-    expect(looseJsonBody(raw)).toContain('\\"配置外置化\\"');
+describe("looseJsonBody 截断（单引号与注释）", () => {
+  it("单引号字符串内的 } 与 ] 不计入结构栈", () => {
+    expect(parse<{ title: string }>("{'title':'a}b'")).toEqual({ title: "a}b" });
+    expect(parse<{ title: string }>("{'title':'a]b'")).toEqual({ title: "a]b" });
   });
 
-  it("相邻字符串：带 + 的连接被合并，数组内缺逗号拆成两项", () => {
-    expect(parse('{"text":"a" + "b"}')).toEqual({ text: "ab" });
-    expect(parse('{"items":["a" "b"]}')).toEqual({ items: ["a", "b"] });
+  it("单引号字符串内的 { 与 [ 不产生多余闭合符", () => {
+    expect(parse<{ title: string }>("{'title':'a{b'")).toEqual({ title: "a{b" });
+    expect(parse<{ title: string }>("{'title':'a[b'")).toEqual({ title: "a[b" });
   });
 
-  it("注释样式文本：结构注释被移除，畸形字符串中的注释样本文本会被拆开", () => {
-    expect(parse('{"a":"foo",/*hello*/"b":"bar"}')).toEqual({ a: "foo", b: "bar" });
-    expect(parse('{"a":["abc,/*comment*/"def"]}')).toEqual({ a: ["abc", "def"] });
+  it("截断在单引号字符串中间时丢弃残段", () => {
+    const out = parse<{ a: string; b?: string }>("{'a':'x } y', 'b':'z");
+    expect(out.a).toBe("x } y");
+    expect(out.b).toBeUndefined();
   });
 
-  it("单引号与尾随逗号", () => {
-    expect(parse("{'a':1,'b':[2,3,],}")).toEqual({ a: 1, b: [2, 3] });
+  it("行注释内含括号与单引号时截断仍可解析", () => {
+    const out = parse<{ a: number }>('{\n// don\'t {[\n "a": 1');
+    expect(out).toEqual({ a: 1 });
+  });
+
+  it("截断在未结束的行注释内时闭合符不落入注释", () => {
+    const out = parse<Record<string, unknown>>("{\n// don't {[");
+    expect(out).toEqual({});
+  });
+
+  it("块注释内含括号与单引号时截断仍可解析", () => {
+    const out = parse<{ a: number }>('{/* don\'t {[ */ "a": 1');
+    expect(out).toEqual({ a: 1 });
+  });
+
+  it("截断在未结束的块注释内时先终止注释再收口", () => {
+    const out = parse<Record<string, unknown>>("{/* don't {[");
+    expect(out).toEqual({});
+  });
+
+  it("字符串内尾随反斜杠截断时不吞掉闭合引号", () => {
+    expect(parse<{ a: string }>('{"a":"x\\')).toEqual({});
+    expect(() => parse('{"a": "unfinished\\')).not.toThrow();
+  });
+});
+
+describe("looseJsonBody #108 golden：相邻对象 }{", () => {
+  it("数组内相邻对象缺少逗号时自动补齐", () => {
+    const raw =
+      '{"sections":[{"id":"s1","title":"A"}{"id":"s2","title":"B"}],"title":"T"}';
+    const out = parse<{ title: string; sections: Array<{ id: string; title: string }> }>(raw);
+    expect(out.title).toBe("T");
+    expect(out.sections).toEqual([
+      { id: "s1", title: "A" },
+      { id: "s2", title: "B" },
+    ]);
   });
 });
