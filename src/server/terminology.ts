@@ -64,12 +64,13 @@ let glossaryCache: { path: string; mtimeMs: number; rules: TermRule[] } | null =
 /** 带 mtime 缓存读取术语表；文件不存在时返回空规则（不影响无术语表的任务） */
 export function loadGlossary(filePath: string = glossaryPath()): TermRule[] {
   try {
-    if (!existsSync(filePath)) return [];
-    const info = statSync(filePath);
+    // 运行时数据目录在部署时可能变化，显式告知打包器不要追踪该路径
+    if (!existsSync(/*turbopackIgnore: true*/ filePath)) return [];
+    const info = statSync(/*turbopackIgnore: true*/ filePath);
     if (glossaryCache && glossaryCache.path === filePath && glossaryCache.mtimeMs === info.mtimeMs) {
       return glossaryCache.rules;
     }
-    const rules = parseGlossary(readFileSync(filePath, "utf8"));
+    const rules = parseGlossary(readFileSync(/*turbopackIgnore: true*/ filePath, "utf8"));
     glossaryCache = { path: filePath, mtimeMs: info.mtimeMs, rules };
     return rules;
   } catch (err) {
