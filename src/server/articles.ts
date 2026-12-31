@@ -28,6 +28,14 @@ import {
   type VerifyPair,
   type VerifyResult,
 } from "@/lib/semantic";
+import {
+  canonicalTerms,
+  parseTerminologyVerdicts,
+  replaceConfirmedOccurrences,
+  scanArticleTerminology,
+  terminologyVerifyPrompt,
+  type TermRule,
+} from "./terminology";
 
 export type ArticleDetailLevel = "concise" | "standard" | "detailed";
 
@@ -255,6 +263,7 @@ function outlinePrompt(catalog: CitationCatalog, detail: ArticleDetailLevel, pur
 }
 
 function sectionPrompt(
+  system: string,
   catalog: CitationCatalog,
   outline: ArticleDraftOutline,
   section: ArticleDraftOutline["sections"][number],
@@ -284,7 +293,7 @@ function sectionPrompt(
   ]
     .filter(Boolean)
     .join("\n");
-  return { system: SYSTEM_PROMPT, user };
+  return { system, user };
 }
 
 export interface ArticleServiceOptions {
@@ -294,7 +303,12 @@ export interface ArticleServiceOptions {
   readFrame?: (file: string) => Promise<string | null>;
   /** 步骤记录（07 号票：进度真实、刷新可见） */
   activities?: ActivityStore;
+  /** 术语规则：约束生成用词，并在发布前核对疑似误写 */
+  glossary?: TermRule[];
 }
+
+/** 单次批量术语核对的命中上限，避免长文拉高成本 */
+const TERMINOLOGY_CHECK_LIMIT = 24;
 
 export interface GenerateArticleInput {
   taskId: string;
@@ -354,6 +368,109 @@ interface PipelineInput {
 
 export class ArticleService {
   constructor(private readonly opts: ArticleServiceOptions) {}
+
+  /** 将术语表中的标准写法注入系统提示，从源头减少误识词与异写 */
+  private systemPrompt(): string {
+    const terms = canonicalTerms(this.opts.glossary ?? []);
+    if (terms.length === 0) return SYSTEM_PROMPT;
+    return (
+      SYSTEM_PROMPT +
+      "\n术语与专有名词统一使用下列标准写法：" +
+      terms.slice(0, 160).join("、") +
+      "；不要使用同音误识词或自行改写。"
+    );
+  }
+
+  /**
+   * 发布前术语核对：扫描疑似误写 → LLM 结合语境判定 → 仅替换确认项并记录 limitations。
+   * 与语义核对一致，属于质量增强而非门禁：核对失败不阻塞发布，也不误伤正文。
+   */
+  private async checkTerminology(
+    draft: Article,
+    input: PipelineInput,
+    onModel: (model: string) => void,
+  ): Promise<{ article: Article; limitations: Article["limitations"] }> {
+    const rules = this.opts.glossary ?? [];
+    if (rules.length === 0) return { article: draft, limitations: [] };
+    const step =
+      this.opts.activities?.start({
+        taskId: input.taskId,
+        kind: "verify",
+        runId: input.runId,
+        phase: "validate",
+        title: "核对术语",
+        articleId: input.record.id,
+      }) ?? null;
+    const finish = (ok: boolean, message: string) => {
+      if (step) {
+        this.opts.activities?.finish(step.id, {
+          ok,
+          status: ok ? "completed" : "failed",
+          message: message.slice(0, 200),
+        });
+      }
+    };
+    const occurrences = scanArticleTerminology(draft, rules);
+    if (occurrences.length === 0) {
+      finish(true, "术语核对通过，未发现误写");
+      return { article: draft, limitations: [] };
+    }
+    const items = occurrences.slice(0, TERMINOLOGY_CHECK_LIMIT);
+    let errors: number[];
+    try {
+      const raw = await this.opts.llm.generate(
+        [
+          {
+            role: "system",
+            content: "你是严谨的术语校对员。只依据上下文判断用词是否为术语误写，不引入外部知识。输出严格 JSON。",
+          },
+          { role: "user", content: terminologyVerifyPrompt(items) },
+        ],
+        () => {},
+        {
+          operation: "article.terminology",
+          signal: input.signal,
+          onModel,
+        },
+      );
+      errors = parseTerminologyVerdicts(raw, items.length);
+    } catch (err) {
+      finish(false, "术语核对未完成（不影响文章）");
+      logWarn("article terminology check failed; continuing", {
+        task_id: input.taskId,
+        trace_id: input.traceId,
+        article_id: input.record.id,
+        ...errorFields(err),
+      });
+      return { article: draft, limitations: [] };
+    }
+    if (errors.length === 0) {
+      finish(true, `${occurrences.length} 处疑似术语均符合语境`);
+      return { article: draft, limitations: [] };
+    }
+    const applied = replaceConfirmedOccurrences(draft, occurrences, errors);
+    const byTerm = new Map<string, Set<number>>();
+    for (const idx of errors) {
+      const hit = occurrences[idx];
+      if (!hit) continue;
+      const label = `${hit.wrong} → ${hit.canonical}`;
+      const sections = byTerm.get(label) ?? new Set<number>();
+      sections.add(hit.sectionNo);
+      byTerm.set(label, sections);
+    }
+    const limitations: Article["limitations"] = [...byTerm].map(([label, sections]) => ({
+      text: `术语核对：第 ${[...sections].sort((a, b) => a - b).join("、")} 章「${label}」已按术语表统一`,
+    }));
+    finish(true, `已统一 ${errors.length} 处术语（${byTerm.size} 类）`);
+    logInfo("article terminology checked", {
+      task_id: input.taskId,
+      trace_id: input.traceId,
+      article_id: input.record.id,
+      occurrences: occurrences.length,
+      corrected: applied.count,
+    });
+    return { article: applied.article, limitations };
+  }
 
   /** 同步生成（保留给测试与旧调用方；生产路径走 runForJob） */
   async generate(input: GenerateArticleInput): Promise<ArticleRecord> {
@@ -474,7 +591,7 @@ export class ArticleService {
         let outlineParsed: ArticleDraftOutline | null = null;
         for (let attempt = 0; attempt < 2 && !outlineParsed; attempt++) {
           const messages: LLMMessage[] = [
-            { role: "system", content: SYSTEM_PROMPT },
+            { role: "system", content: this.systemPrompt() },
             { role: "user", content: outlinePrompt(input.catalog, detail, purpose) },
           ];
           if (attempt > 0) {
@@ -589,7 +706,7 @@ export class ArticleService {
           input.catalog,
           input.frameFiles,
         );
-        const prompt = sectionPrompt(input.catalog, outline, section, detail, purpose, images);
+        const prompt = sectionPrompt(this.systemPrompt(), input.catalog, outline, section, detail, purpose, images);
         const content: Array<{ type: "text"; text: string } | { type: "image_url"; image_url: { url: string } }> = [
           { type: "text", text: prompt.user },
         ];
@@ -873,11 +990,14 @@ export class ArticleService {
         });
       }
 
+      const termResult = await this.checkTerminology(
+        { title: outline.title, sections, mindMap: outline.mindMap, limitations: [] },
+        input,
+        onModel,
+      );
       const article = normalizeArticle({
-        title: outline.title,
-        sections,
-        mindMap: outline.mindMap,
-        limitations: verifyLimitations,
+        ...termResult.article,
+        limitations: [...verifyLimitations, ...termResult.limitations],
       });
       input.hooks?.onPhase?.("validate");
       const validateStep = steps?.start({

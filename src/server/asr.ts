@@ -13,6 +13,8 @@ export interface TranscriptSegment {
   start: number;
   end: number;
   text: string;
+  /** 术语纠错前的 ASR 原词；仅用于核对与回退，不进入引用目录与提示词 */
+  rawText?: string;
 }
 
 export interface Transcript {

@@ -81,7 +81,7 @@ describe("07 号票：进度模型", () => {
     const steps = activities.listForTask("task-progress-1").filter((s) => s.kind !== "model");
     const outline = steps.filter((s) => s.phase === "outline");
     const sections = steps.filter((s) => s.kind === "section");
-    const validate = steps.filter((s) => s.phase === "validate");
+    const validate = steps.filter((s) => s.kind === "stage" && s.phase === "validate");
     const publish = steps.filter((s) => s.phase === "publish");
     expect(outline).toHaveLength(1);
     expect(sections).toHaveLength(3);

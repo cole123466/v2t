@@ -15,6 +15,7 @@ import { failOrphanTasks, purgeExpiredMedia, type MaintenanceDeps } from "./main
 import { QaService, QaStore } from "./qa";
 import { ShareStore } from "./shares";
 import { TaskRunner } from "./runner";
+import { loadGlossary } from "./terminology";
 import { createYtDlpProvider, type SourceProvider } from "./source";
 import { TaskStore } from "./tasks";
 import { errorFields, logError, logInfo, logWarn } from "./log";
@@ -44,7 +45,7 @@ export interface Runtime extends MaintenanceDeps {
  * 不做版本校验就会出现「代码已是新的、拿到的 runner 还是旧的」——
  * 例如调用 runner.isQueueFull() 抛 "is not a function"。
  */
-export const RUNTIME_VERSION = 4;
+export const RUNTIME_VERSION = 5;
 
 interface CachedRuntime {
   version: number;
@@ -90,15 +91,19 @@ export function getRuntime(): Runtime {
     applyDataFixes(db);
     const store = new TaskStore(db);
     const source = createYtDlpProvider();
+    const llm = createOpenAiCompatibleLlm();
+    // 术语表仅在 runtime 初始化时读取一次；修改术语表后需重启服务生效
+    const glossary = loadGlossary();
     const runner = new TaskRunner({
       store,
       dataDir,
       asr: createSiliconFlowAsr(),
       source,
       chunkSeconds: getAsrChunkSeconds(),
+      glossary,
+      llm,
     });
     const generations = new GenerationStore(db);
-    const llm = createOpenAiCompatibleLlm();
     const generationService = new GenerationService({ store: generations, llm });
     const articles = new ArticleStore(db);
     const activities = new ActivityStore(db);
@@ -107,6 +112,7 @@ export function getRuntime(): Runtime {
       store: articles,
       llm,
       activities,
+      glossary,
       readFrame: async (file) => {
         const { readFile } = await import("node:fs/promises");
         const bytes = await readFile(file).catch(() => null);
