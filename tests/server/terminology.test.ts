@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -10,12 +10,12 @@ import {
   applyTerminology,
   canonicalTerms,
   correctTranscript,
-  glossaryPath,
   loadGlossary,
   parseGlossary,
   parseTerminologyVerdicts,
   replaceConfirmedOccurrences,
   scanArticleTerminology,
+  scanTranscriptTerminology,
   terminologyVerifyPrompt,
   type TermRule,
 } from "@/server/terminology";
@@ -77,15 +77,19 @@ describe("术语表解析与前置纠错", () => {
     expect(canonicalTerms(rules)).toEqual(["这张礼装", "宝具", "礼装"]);
   });
 
-  it("本地术语表可解析出真实规则", async () => {
-    const file = glossaryPath();
-    const markdown = await readFile(file, "utf8").catch(() => "");
-    if (!markdown) return; // 无本地术语表时跳过
-    const rules = parseGlossary(markdown);
-    expect(rules.length).toBeGreaterThan(300);
-    expect(rules).toContainEqual({ canonical: "宝具", wrong: "保级" });
-    expect(rules).toContainEqual({ canonical: "礼装", wrong: "李庄" });
-    expect(loadGlossary(file).length).toBe(rules.length);
+  it("loadGlossary 从给定文件读取规则；缺失时返回空规则", async () => {
+    const file = path.join(dir, "glossary.md");
+    await writeFile(
+      file,
+      [
+        "| 正词 | ASR 误识片段 | 说明 |",
+        "| --- | --- | --- |",
+        "| 宝具 | `保级` | 近音 |",
+      ].join("\n"),
+      "utf8",
+    );
+    expect(loadGlossary(file)).toEqual([{ canonical: "宝具", wrong: "保级" }]);
+    expect(loadGlossary(path.join(dir, "missing-glossary.md"))).toEqual([]);
   });
 
   it("最长匹配优先且单遍替换不连锁误改", () => {
@@ -95,23 +99,30 @@ describe("术语表解析与前置纠错", () => {
     });
   });
 
-  it("correctTranscript 只改 seg.text，保留时间戳", () => {
+  it("仅按 LLM 确认的命中位置纠错，rawText 保留 ASR 原词", () => {
     const transcript = {
       durationSec: 20,
       timestampsMissing: false,
       segments: [
-        { start: 1, end: 3, text: "保级伤害很高" },
+        { start: 1, end: 3, text: "放保级，系统修复了异常" },
         { start: 4, end: 6, text: "这页正常文本" },
       ],
     };
-    const result = correctTranscript(transcript, RULES);
+    const hits = scanTranscriptTerminology(transcript.segments, RULES);
+    expect(hits.map((h) => [h.wrong, h.canonical, h.segmentNo])).toEqual([
+      ["保级", "宝具", 1],
+      ["修复", "舒服", 1],
+    ]);
+    // 仅确认第 0 处（保级 → 宝具），第 1 处（修复）按语境保留
+    const result = correctTranscript(transcript, hits, [0]);
     expect(result.count).toBe(1);
-    expect(result.transcript.segments[0]).toEqual({ start: 1, end: 3, text: "宝具伤害很高" });
+    expect(result.transcript.segments[0]).toEqual({
+      start: 1,
+      end: 3,
+      text: "放宝具，系统修复了异常",
+      rawText: "放保级，系统修复了异常",
+    });
     expect(result.transcript.segments[1]).toBe(transcript.segments[1]);
-  });
-
-  it("术语表缺失时返回空规则，不抛错", () => {
-    expect(loadGlossary(path.join(dir, "missing-glossary.md"))).toEqual([]);
   });
 });
 
@@ -144,12 +155,51 @@ describe("发布前术语核对", () => {
     });
   });
 
-  it("核对提示与解析：容错 JSON、非法 verdict 按 ok 处理", () => {
+  it("参差行宽的表格按自然顺序映射，不会错位替换", () => {
+    const article: Article = {
+      title: "表格测试",
+      sections: [
+        {
+          id: "s1",
+          title: "第一章",
+          blocks: [
+            { type: "paragraph", text: "开头" },
+            {
+              type: "table",
+              caption: "保级说明",
+              header: ["名", "值"],
+              rows: [["保级", "甲", "李庄"], ["乙"]],
+            },
+          ],
+        },
+      ],
+      mindMap: [],
+      limitations: [],
+    };
+    const hits = scanArticleTerminology(article, RULES);
+    // caption 0, header 1-2, row0 3-5, row1 6
+    expect(hits.map((h) => [h.textNo, h.wrong])).toEqual([
+      [0, "保级"],
+      [3, "保级"],
+      [5, "李庄"],
+    ]);
+    // 只确认 row0 的「保级」（索引 1）
+    const result = replaceConfirmedOccurrences(article, hits, [1]);
+    expect(result.article.sections[0].blocks[1]).toEqual({
+      type: "table",
+      caption: "保级说明",
+      header: ["名", "值"],
+      rows: [["宝具", "甲", "李庄"], ["乙"]],
+    });
+  });
+
+  it("核对提示与解析：容错 JSON，空串/布尔等脏索引一律按 ok", () => {
     const article = makeArticle("放保级时换李庄");
     const hits = scanArticleTerminology(article, RULES);
     expect(terminologyVerifyPrompt(hits)).toContain("保级");
     expect(terminologyVerifyPrompt(hits)).toContain("宝具");
-    expect(parseTerminologyVerdicts('```json\n{"results":[{"i":0,"verdict":"error"},{"i":1,"verdict":"ok"}]}\n```', 2)).toEqual([0]);
+    expect(parseTerminologyVerdicts("```json\n{\"results\":[{\"i\":0,\"verdict\":\"error\"},{\"i\":1,\"verdict\":\"ok\"}]}\n```", 2)).toEqual([0]);
+    expect(parseTerminologyVerdicts('{"results":[{"i":"","verdict":"error"},{"i":false,"verdict":"error"},{"i":1.5,"verdict":"error"}]}', 2)).toEqual([]);
     expect(parseTerminologyVerdicts("不是 JSON", 2)).toEqual([]);
   });
 

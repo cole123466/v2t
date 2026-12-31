@@ -91,6 +91,8 @@ export function getRuntime(): Runtime {
     applyDataFixes(db);
     const store = new TaskStore(db);
     const source = createYtDlpProvider();
+    const llm = createOpenAiCompatibleLlm();
+    // 术语表仅在 runtime 初始化时读取一次；修改术语表后需重启服务生效
     const glossary = loadGlossary();
     const runner = new TaskRunner({
       store,
@@ -99,9 +101,9 @@ export function getRuntime(): Runtime {
       source,
       chunkSeconds: getAsrChunkSeconds(),
       glossary,
+      llm,
     });
     const generations = new GenerationStore(db);
-    const llm = createOpenAiCompatibleLlm();
     const generationService = new GenerationService({ store: generations, llm });
     const articles = new ArticleStore(db);
     const activities = new ActivityStore(db);

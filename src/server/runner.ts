@@ -1,6 +1,7 @@
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { chunkAudio, extractAudio, probe, type AudioChunk } from "./ffmpeg";
-import type { ASRProvider, TranscriptSegment } from "./asr";
+import type { ASRProvider, Transcript, TranscriptSegment } from "./asr";
+import type { LLMProvider } from "./generations";
 import {
   closeUncovered,
   extractSubtitleTrack,
@@ -9,7 +10,13 @@ import {
 } from "./subtitle";
 import { audioPath, sourcePath, taskDir, transcriptPath } from "./paths";
 import { extractOverviewFrames, overviewFrameCount } from "./frames";
-import { correctTranscript, type TermRule } from "./terminology";
+import {
+  correctTranscript,
+  parseTerminologyVerdicts,
+  scanTranscriptTerminology,
+  terminologyVerifyPrompt,
+  type TermRule,
+} from "./terminology";
 import type { SourceProvider } from "./source";
 import type { Task, TaskPatch, TaskStore } from "./tasks";
 import { elapsedMs, errorFields, logError, logInfo, logWarn } from "./log";
@@ -28,9 +35,14 @@ export interface RunnerOptions {
   overviewFrames?: number;
   /** 同时等待处理的任务上限（不含正在处理的那个），默认 3 */
   queueLimit?: number;
-  /** 术语纠错规则；在转写落盘前做最长匹配替换，统一输入与引用原文 */
+  /** 术语纠错规则；命中后需经 LLM 结合语境确认才替换，并在 rawText 保留原词 */
   glossary?: TermRule[];
+  /** 术语核对用的 LLM；缺失时跳过转写侧纠错，保留 ASR 原词 */
+  llm?: LLMProvider;
 }
+
+/** 单次转写术语核对的命中上限 */
+const TRANSCRIPT_TERMINOLOGY_LIMIT = 24;
 
 /**
  * 默认 10 分钟一段。提供方的硬限制是 ≤1h / ≤50MB，但单次请求实际会被网关在
@@ -384,14 +396,43 @@ export class TaskRunner {
     language: string | undefined,
     timestampsMissing: boolean,
   ): Promise<void> {
-    const corrected = correctTranscript(
-      { durationSec, segments, language, timestampsMissing },
-      this.opts.glossary ?? [],
-    );
-    if (corrected.count > 0) {
-      logInfo("transcript terminology corrected", { count: corrected.count });
+    let transcript: Transcript = { durationSec, segments, language, timestampsMissing };
+    const rules = this.opts.glossary ?? [];
+    if (rules.length > 0 && this.opts.llm) {
+      const hits = scanTranscriptTerminology(segments, rules);
+      if (hits.length > 0) {
+        const items = hits.slice(0, TRANSCRIPT_TERMINOLOGY_LIMIT);
+        try {
+          const raw = await this.opts.llm.generate(
+            [
+              {
+                role: "system",
+                content:
+                  "你是严谨的术语校对员。只依据上下文判断用词是否为术语误写，不引入外部知识。输出严格 JSON。",
+              },
+              { role: "user", content: terminologyVerifyPrompt(items) },
+            ],
+            () => {},
+            { operation: "transcript.terminology" },
+          );
+          const confirmed = parseTerminologyVerdicts(raw, items.length);
+          if (confirmed.length > 0) {
+            const corrected = correctTranscript(transcript, hits, confirmed);
+            transcript = corrected.transcript;
+            logInfo("transcript terminology corrected", {
+              count: corrected.count,
+              candidates: hits.length,
+            });
+          }
+        } catch (err) {
+          // 核对失败不阻塞就绪：保留 ASR 原词，文章侧仍会做发布前术语核对
+          logWarn("transcript terminology check failed; keeping raw text", {
+            ...errorFields(err),
+          });
+        }
+      }
     }
-    await writeFile(transcriptPath(dir), JSON.stringify(corrected.transcript, null, 2), "utf8");
+    await writeFile(transcriptPath(dir), JSON.stringify(transcript, null, 2), "utf8");
   }
 
   private patch(taskId: string, patch: TaskPatch): void {

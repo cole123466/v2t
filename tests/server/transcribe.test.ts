@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { openDb, type Db } from "@/server/db";
 import type { ASRProvider, ASRResult, Transcript } from "@/server/asr";
+import type { LLMProvider } from "@/server/generations";
 import { TaskRunner } from "@/server/runner";
 import { TaskStore, type Task } from "@/server/tasks";
 
@@ -108,33 +109,44 @@ describe("转写管线（Seam A · ASR 注入）", () => {
     expect(files.some((f) => f.startsWith("chunk-"))).toBe(false);
   });
 
-  it('注入术语表：ASR 同音误识在转写落盘前被纠正', async () => {
+  it('注入术语表：仅 LLM 确认的误识被纠正，rawText 保留原词', async () => {
     const asr: ASRProvider = {
       async transcribe(): Promise<ASRResult> {
         return {
-          segments: [{ start: 0.1, end: 1.0, text: '放保级带浙江李庄' }],
+          segments: [{ start: 0.1, end: 1.0, text: '放保级，系统修复了异常' }],
           timestampsMissing: false,
         };
+      },
+    };
+    const calls: string[] = [];
+    const llm: LLMProvider = {
+      async generate(messages) {
+        calls.push(JSON.stringify(messages));
+        // 仅确认「保级 → 宝具」，「修复」按语境保留
+        return JSON.stringify({ results: [{ i: 0, verdict: 'error' }, { i: 1, verdict: 'ok' }] });
       },
     };
     const runner = new TaskRunner({
       store,
       dataDir: dir,
       asr,
+      llm,
       glossary: [
         { canonical: '宝具', wrong: '保级' },
-        { canonical: '这张礼装', wrong: '浙江李庄' },
-        { canonical: '礼装', wrong: '李庄' },
+        { canonical: '舒服', wrong: '修复' },
       ],
     });
     const task = await makeTask('glossary.mp4', fixture);
     runner.enqueue(task.id);
     await runner.whenIdle();
 
+    expect(store.get(task.id)?.status).toBe('ready');
+    expect(calls.some((c) => c.includes('术语校对员'))).toBe(true);
     const transcript = JSON.parse(
       await readFile(path.join(dir, 'tasks', task.id, 'transcript.json'), 'utf8'),
     ) as Transcript;
-    expect(transcript.segments[0].text).toBe('放宝具带这张礼装');
+    expect(transcript.segments[0].text).toBe('放宝具，系统修复了异常');
+    expect(transcript.segments[0].rawText).toBe('放保级，系统修复了异常');
   });
 
   it("ASR 失败：任务进入 failed 且错误原因落库", async () => {

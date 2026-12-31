@@ -1,7 +1,7 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { looseJsonBody, type Article, type ArticleBlock } from "./article";
-import type { Transcript } from "./asr";
+import type { Transcript, TranscriptSegment } from "./asr";
 import { getDataDir } from "./config";
 import { errorFields, logWarn } from "./log";
 
@@ -23,6 +23,18 @@ export interface TermOccurrence {
   start: number;
   end: number;
   /** 误写所在的句子片段，供 LLM 结合语境判定 */
+  context: string;
+}
+
+/** 转写段中命中的一处疑似术语误写 */
+export interface TranscriptTermHit {
+  wrong: string;
+  canonical: string;
+  /** 与 sectionNo 同值，复用 terminologyVerifyPrompt */
+  sectionNo: number;
+  segmentNo: number;
+  start: number;
+  end: number;
   context: string;
 }
 
@@ -59,22 +71,15 @@ export function parseGlossary(markdown: string): TermRule[] {
   return rules.sort((a, b) => b.wrong.length - a.wrong.length);
 }
 
-let glossaryCache: { path: string; mtimeMs: number; rules: TermRule[] } | null = null;
-
-/** 带 mtime 缓存读取术语表；文件不存在时返回空规则（不影响无术语表的任务） */
+/** 启动时读取一次术语表；文件不存在时返回空规则。修改文件后需重启服务生效。 */
 export function loadGlossary(filePath: string = glossaryPath()): TermRule[] {
   try {
     // 运行时数据目录在部署时可能变化，显式告知打包器不要追踪该路径
-    if (!existsSync(/*turbopackIgnore: true*/ filePath)) return [];
-    const info = statSync(/*turbopackIgnore: true*/ filePath);
-    if (glossaryCache && glossaryCache.path === filePath && glossaryCache.mtimeMs === info.mtimeMs) {
-      return glossaryCache.rules;
-    }
-    const rules = parseGlossary(readFileSync(/*turbopackIgnore: true*/ filePath, "utf8"));
-    glossaryCache = { path: filePath, mtimeMs: info.mtimeMs, rules };
-    return rules;
+    return parseGlossary(readFileSync(/*turbopackIgnore: true*/ filePath, "utf8"));
   } catch (err) {
-    logWarn("terminology glossary load failed", { path: filePath, ...errorFields(err) });
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      logWarn("terminology glossary load failed", { path: filePath, ...errorFields(err) });
+    }
     return [];
   }
 }
@@ -95,7 +100,12 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function compile(rules: TermRule[]): { regex: RegExp; map: Map<string, string> } | null {
+interface CompiledRules {
+  regex: RegExp;
+  map: Map<string, string>;
+}
+
+function compile(rules: TermRule[]): CompiledRules | null {
   const sorted = rules
     .filter((r) => r.wrong && r.canonical && r.wrong !== r.canonical)
     .sort((a, b) => b.wrong.length - a.wrong.length || a.wrong.localeCompare(b.wrong));
@@ -104,10 +114,7 @@ function compile(rules: TermRule[]): { regex: RegExp; map: Map<string, string> }
   return { regex: new RegExp(sorted.map((r) => escapeRegExp(r.wrong)).join("|"), "g"), map };
 }
 
-/** 单遍最长匹配替换：替换结果不会被二次扫描，避免连锁误改 */
-export function applyTerminology(text: string, rules: TermRule[]): { text: string; count: number } {
-  const compiled = compile(rules);
-  if (!compiled || !text) return { text, count: 0 };
+function replaceCompiled(text: string, compiled: CompiledRules): { text: string; count: number } {
   let count = 0;
   const out = text.replace(compiled.regex, (matched) => {
     count += 1;
@@ -116,16 +123,86 @@ export function applyTerminology(text: string, rules: TermRule[]): { text: strin
   return { text: out, count };
 }
 
-/** 转写段纠错：前置接入 runner，让生成输入与引用原文都使用标准术语 */
+/** 单遍最长匹配替换：替换结果不会被二次扫描，避免连锁误改 */
+export function applyTerminology(text: string, rules: TermRule[]): { text: string; count: number } {
+  const compiled = compile(rules);
+  if (!compiled || !text) return { text, count: 0 };
+  return replaceCompiled(text, compiled);
+}
+
+function sentenceAround(text: string, pos: number): string {
+  let start = 0;
+  for (let i = pos - 1; i >= 0; i--) {
+    if (SENTENCE_BREAKS.includes(text[i])) {
+      start = i + 1;
+      break;
+    }
+  }
+  let end = text.length;
+  for (let i = pos; i < text.length; i++) {
+    if (SENTENCE_BREAKS.includes(text[i])) {
+      end = i + 1;
+      break;
+    }
+  }
+  return text.slice(start, end).replace(CITE_TOKEN, "").replace(/\s+/g, " ").trim().slice(0, 140);
+}
+
+/** 扫描转写段中的疑似术语误写，供 LLM 结合语境判定 */
+export function scanTranscriptTerminology(
+  segments: TranscriptSegment[],
+  rules: TermRule[],
+): TranscriptTermHit[] {
+  const compiled = compile(rules);
+  if (!compiled) return [];
+  const hits: TranscriptTermHit[] = [];
+  segments.forEach((seg, i) => {
+    for (const m of seg.text.matchAll(compiled.regex)) {
+      const canonical = compiled.map.get(m[0]);
+      if (!canonical || m[0] === canonical) continue;
+      const start = m.index ?? 0;
+      hits.push({
+        wrong: m[0],
+        canonical,
+        sectionNo: i + 1,
+        segmentNo: i + 1,
+        start,
+        end: start + m[0].length,
+        context: sentenceAround(seg.text, start),
+      });
+    }
+  });
+  return hits;
+}
+
+/**
+ * 只按确认的命中位置纠正转写段，并在 rawText 保留 ASR 原词。
+ * rawText 不进入引用目录与提示词，用于核对与回退，避免误改不可逆。
+ */
 export function correctTranscript(
   transcript: Transcript,
-  rules: TermRule[],
+  hits: TranscriptTermHit[],
+  confirmedIndices: number[],
 ): { transcript: Transcript; count: number } {
+  const bySegment = new Map<number, Array<{ start: number; end: number; canonical: string }>>();
+  for (const idx of confirmedIndices) {
+    const hit = hits[idx];
+    if (!hit) continue;
+    const list = bySegment.get(hit.segmentNo) ?? [];
+    list.push({ start: hit.start, end: hit.end, canonical: hit.canonical });
+    bySegment.set(hit.segmentNo, list);
+  }
+  if (bySegment.size === 0) return { transcript, count: 0 };
   let count = 0;
-  const segments = transcript.segments.map((seg) => {
-    const r = applyTerminology(seg.text, rules);
-    count += r.count;
-    return r.count > 0 ? { ...seg, text: r.text } : seg;
+  const segments = transcript.segments.map((seg, si) => {
+    const list = bySegment.get(si + 1);
+    if (!list) return seg;
+    let out = seg.text;
+    for (const r of list.sort((a, b) => b.start - a.start)) {
+      out = out.slice(0, r.start) + r.canonical + out.slice(r.end);
+      count += 1;
+    }
+    return { ...seg, text: out, rawText: seg.rawText ?? seg.text };
   });
   return { transcript: count > 0 ? { ...transcript, segments } : transcript, count };
 }
@@ -150,25 +227,7 @@ function blockTexts(block: ArticleBlock): string[] {
   }
 }
 
-function sentenceAround(text: string, pos: number): string {
-  let start = 0;
-  for (let i = pos - 1; i >= 0; i--) {
-    if (SENTENCE_BREAKS.includes(text[i])) {
-      start = i + 1;
-      break;
-    }
-  }
-  let end = text.length;
-  for (let i = pos; i < text.length; i++) {
-    if (SENTENCE_BREAKS.includes(text[i])) {
-      end = i + 1;
-      break;
-    }
-  }
-  return text.slice(start, end).replace(CITE_TOKEN, "").replace(/\s+/g, " ").trim().slice(0, 140);
-}
-
-/** 按与 blockTexts 相同的顺序映射块内文本 */
+/** 按与 blockTexts 完全相同的自然顺序映射块内文本（含参差行宽） */
 function mapBlockTexts(block: ArticleBlock, fn: (text: string, textNo: number) => string): ArticleBlock {
   switch (block.type) {
     case "code":
@@ -181,14 +240,12 @@ function mapBlockTexts(block: ArticleBlock, fn: (text: string, textNo: number) =
     case "list":
       return { ...block, items: block.items.map(fn) };
     case "table": {
-      const offset = block.caption === undefined ? 0 : 1;
+      let cursor = block.caption === undefined ? 0 : 1;
       return {
         ...block,
         ...(block.caption === undefined ? {} : { caption: fn(block.caption, 0) }),
-        header: block.header.map((text, i) => fn(text, offset + i)),
-        rows: block.rows.map((row, ri) =>
-          row.map((text, ci) => fn(text, offset + block.header.length + ri * row.length + ci)),
-        ),
+        header: block.header.map((text) => fn(text, cursor++)),
+        rows: block.rows.map((row) => row.map((text) => fn(text, cursor++))),
       };
     }
   }
@@ -261,7 +318,9 @@ export function replaceConfirmedOccurrences(
 }
 
 /** 批量术语核对提示：逐条判断上下文中的疑似误写是否确属错误 */
-export function terminologyVerifyPrompt(items: TermOccurrence[]): string {
+export function terminologyVerifyPrompt(
+  items: Array<Pick<TermOccurrence, "sectionNo" | "wrong" | "canonical" | "context">>,
+): string {
   return [
     "逐条判断下面文章中的用词是否是术语/专名误写。只依据上下文判断，不引入外部知识。",
     "verdict 取值：error（确属误写，应改为给定正词）/ ok（语境中合理，保留原文）。",
@@ -275,7 +334,13 @@ export function terminologyVerifyPrompt(items: TermOccurrence[]): string {
   ].join("\n");
 }
 
-/** 解析核对结果；解析失败/条目缺失/非法 verdict 一律按 ok，宁可漏判不可误伤正文 */
+function parseIndex(value: unknown): number {
+  if (typeof value === "number") return Number.isInteger(value) ? value : -1;
+  if (typeof value === "string" && /^\d+$/.test(value.trim())) return Number(value.trim());
+  return -1;
+}
+
+/** 解析核对结果；解析失败/条目缺失/非法索引一律按 ok，宁可漏判不可误伤正文 */
 export function parseTerminologyVerdicts(raw: string, count: number): number[] {
   let parsed: unknown;
   try {
@@ -289,8 +354,8 @@ export function parseTerminologyVerdicts(raw: string, count: number): number[] {
   for (const item of list) {
     if (!item || typeof item !== "object") continue;
     const rec = item as Record<string, unknown>;
-    const index = Number(rec.i ?? rec.index);
-    if (!Number.isInteger(index) || index < 0 || index >= count) continue;
+    const index = parseIndex(rec.i ?? rec.index);
+    if (index < 0 || index >= count) continue;
     if (String(rec.verdict ?? "").toLowerCase() === "error") errors.add(index);
   }
   return [...errors].sort((a, b) => a - b);
