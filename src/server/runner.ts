@@ -413,7 +413,11 @@ export class TaskRunner {
               { role: "user", content: terminologyVerifyPrompt(items) },
             ],
             () => {},
-            { operation: "transcript.terminology" },
+            {
+              operation: "transcript.terminology",
+              // 与 ASR 一致：卡住的请求必须超时失败，不能永久占用串行管线
+              signal: AbortSignal.timeout(180_000),
+            },
           );
           const confirmed = parseTerminologyVerdicts(raw, items.length);
           if (confirmed.length > 0) {
