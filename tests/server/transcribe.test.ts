@@ -108,6 +108,35 @@ describe("转写管线（Seam A · ASR 注入）", () => {
     expect(files.some((f) => f.startsWith("chunk-"))).toBe(false);
   });
 
+  it('注入术语表：ASR 同音误识在转写落盘前被纠正', async () => {
+    const asr: ASRProvider = {
+      async transcribe(): Promise<ASRResult> {
+        return {
+          segments: [{ start: 0.1, end: 1.0, text: '放保级带浙江李庄' }],
+          timestampsMissing: false,
+        };
+      },
+    };
+    const runner = new TaskRunner({
+      store,
+      dataDir: dir,
+      asr,
+      glossary: [
+        { canonical: '宝具', wrong: '保级' },
+        { canonical: '这张礼装', wrong: '浙江李庄' },
+        { canonical: '礼装', wrong: '李庄' },
+      ],
+    });
+    const task = await makeTask('glossary.mp4', fixture);
+    runner.enqueue(task.id);
+    await runner.whenIdle();
+
+    const transcript = JSON.parse(
+      await readFile(path.join(dir, 'tasks', task.id, 'transcript.json'), 'utf8'),
+    ) as Transcript;
+    expect(transcript.segments[0].text).toBe('放宝具带这张礼装');
+  });
+
   it("ASR 失败：任务进入 failed 且错误原因落库", async () => {
     const runner = new TaskRunner({ store, dataDir: dir, asr: makeFakeAsr("boom") });
     const task = await makeTask("bad.mp4", fixture);

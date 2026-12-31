@@ -1,6 +1,6 @@
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { chunkAudio, extractAudio, probe, type AudioChunk } from "./ffmpeg";
-import type { ASRProvider, Transcript, TranscriptSegment } from "./asr";
+import type { ASRProvider, TranscriptSegment } from "./asr";
 import {
   closeUncovered,
   extractSubtitleTrack,
@@ -9,6 +9,7 @@ import {
 } from "./subtitle";
 import { audioPath, sourcePath, taskDir, transcriptPath } from "./paths";
 import { extractOverviewFrames, overviewFrameCount } from "./frames";
+import { correctTranscript, type TermRule } from "./terminology";
 import type { SourceProvider } from "./source";
 import type { Task, TaskPatch, TaskStore } from "./tasks";
 import { elapsedMs, errorFields, logError, logInfo, logWarn } from "./log";
@@ -27,6 +28,8 @@ export interface RunnerOptions {
   overviewFrames?: number;
   /** 同时等待处理的任务上限（不含正在处理的那个），默认 3 */
   queueLimit?: number;
+  /** 术语纠错规则；在转写落盘前做最长匹配替换，统一输入与引用原文 */
+  glossary?: TermRule[];
 }
 
 /**
@@ -381,8 +384,14 @@ export class TaskRunner {
     language: string | undefined,
     timestampsMissing: boolean,
   ): Promise<void> {
-    const transcript: Transcript = { durationSec, segments, language, timestampsMissing };
-    await writeFile(transcriptPath(dir), JSON.stringify(transcript, null, 2), "utf8");
+    const corrected = correctTranscript(
+      { durationSec, segments, language, timestampsMissing },
+      this.opts.glossary ?? [],
+    );
+    if (corrected.count > 0) {
+      logInfo("transcript terminology corrected", { count: corrected.count });
+    }
+    await writeFile(transcriptPath(dir), JSON.stringify(corrected.transcript, null, 2), "utf8");
   }
 
   private patch(taskId: string, patch: TaskPatch): void {
